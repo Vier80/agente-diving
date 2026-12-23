@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Agente Diving – risultati dei tuffi (PDF ufficiali -> Notion) (scheda 89)
 
-Versione 0.2 (23/12/2026) · fonti: PDF ufficiali di Omega e dei Giochi, non il sito World Aquatics
+Versione 0.3 (23/12/2026) · fonti: PDF ufficiali di Omega e dei Giochi, non il sito World Aquatics
 ---------------------------------------------------------------------------
 Legge le classifiche ufficiali delle gare elencate in gare_diving.csv e le scrive nel database Notion
 «Agente Diving»: UNA RIGA PER TUFFATORE (o per COPPIA nel sincro) E PER GARA, con posizione e punteggio
@@ -22,17 +22,20 @@ Regole:
 - scrive SOLO righe nuove: non modifica e non cancella mai (regola 10 del README);
 - una prova che non supera i controlli del lettore NON viene scritta: il rapporto la segnala come
   «DA CONTROLLARE» (una riga scritta non si corregge più);
+- basta UNA fase pubblicata ma non letta (es. i preliminari) e la prova non si scrive: altrimenti in Notion
+  finirebbero solo i finalisti. Se però il libro ha il riassunto ufficiale (tipo 74), le fasi si ricavano da lì;
 - tra un PDF e l'altro aspetta 5 secondi; se un sito rifiuta la richiesta, l'agente smette di chiederla
   e NON cerca altre strade: le gare di quel sito si riprovano un altro giorno;
 - russi e bielorussi neutrali (NAB e NAA nei PDF) diventano RUS e BLR;
 - nel sincro i due nomi sono sempre in ordine alfabetico;
-- ritirati (WD): scritti senza posizione; non partiti (DNS): non scritti;
+- ritirati (WD, DNF): scritti senza posizione; non partiti (DNS): non scritti;
 - «ID univoco» = AQUA|<sigla gara>|<3M 10M S3M S10M>|<Gender>|<nomi senza accenti>|<NOC>.
 
 Variabili (Secrets del repository): NOTION_TOKEN, NOTION_DATABASE_ID.
     In prova (DRY_RUN = true) possono mancare: l'agente legge i PDF e prepara solo il rapporto.
 Variabili del workflow: DRY_RUN, DATA_INIZIO (AAAA-MM-GG), SOLO_GARA (sigla o parte del nome).
-Risultati del lancio: rapporto_diving.txt e prova_diving.csv (punto e virgola, per Excel).
+Risultati del lancio: rapporto_diving.txt, prova_diving.csv (punto e virgola, per Excel) e
+pagine_da_controllare.txt (testo delle pagine non capite: serve a Claude per correggere il lettore).
 """
 
 import csv
@@ -47,10 +50,10 @@ from pathlib import Path
 
 import requests
 
-from lettore_pdf import PdfNonCapito, leggi_pagine, testo_pdf
+from lettore_pdf import PdfNonCapito, e_cognome, leggi_pagine, testo_pdf
 
 # ====================================================================== IMPOSTAZIONI
-VERSIONE = "0.2"
+VERSIONE = "0.3"
 CARTELLA = Path(".")
 FILE_GARE = CARTELLA / "gare_diving.csv"
 FILE_INTEGRAZIONI = CARTELLA / "integrazioni_diving.csv"
@@ -125,6 +128,9 @@ sessione.headers.update({
 })
 richieste_fatte = 0
 errori_sito = []
+assenze = {}                  # PDF che non esistono: {indirizzo: risposta del sito}
+non_si_sa = {}                # PDF non ottenuti per un guasto o un rifiuto: {indirizzo: motivo}
+testi_da_controllare = []     # testo delle pagine non capite, per pagine_da_controllare.txt
 siti_chiusi = set()           # siti che ci hanno rifiutato: non li interrogo più in questo lancio
 
 
@@ -171,7 +177,9 @@ def scarica(url):
     global richieste_fatte
     sito = url.split("/")[2]
     if sito in siti_chiusi:
+        non_si_sa[url] = "sito chiuso in questo lancio"
         return None
+    non_si_sa[url] = "nessuna risposta"
     for tentativo in (1, 2):
         try:
             r = sessione.get(url, timeout=90)
@@ -184,7 +192,9 @@ def scarica(url):
                 errori_sito.append(f"{sito} non risponde ({type(e).__name__}): mi fermo con questo sito")
             continue
         if r.status_code == 200 and r.content[:5] == b"%PDF-":
+            non_si_sa.pop(url)
             return r.content
+        non_si_sa[url] = f"HTTP {r.status_code}, {r.headers.get('Content-Type', 'tipo sconosciuto')}"
         if r.status_code == 429 or (r.status_code == 403 and "omegatiming" in sito):
             siti_chiusi.add(sito)
             errori_sito.append(f"{sito} rifiuta le richieste (HTTP {r.status_code}): mi fermo con questo sito")
@@ -194,6 +204,8 @@ def scarica(url):
             continue
         if r.status_code >= 500:
             errori_sito.append(f"{url}: HTTP {r.status_code}")
+            return None
+        assenze[url] = non_si_sa.pop(url)
         return None        # Omega risponde con una pagina vuota e i Giochi con 403/404 quando il PDF non c'è
     return None
 
@@ -220,35 +232,57 @@ def pdf_della_gara(gara):
 
 
 def leggi_pdf_gara(gara):
-    """Scarica e legge i PDF. Restituisce {(prova, Gender): {"fasi": {fase: classifica}, "riassunto": ...,
-    "fonte": indirizzo}} e l'elenco dei problemi."""
+    """Scarica e legge i PDF. Restituisce le prove e l'elenco dei problemi generali. Ogni prova è
+    {"fasi": {fase: classifica}, "riassunto": ..., "fonte": indirizzo, "testi": pagine del PDF,
+     "non_lette": {fase: [problemi]}}  dove «non_lette» = fasi che esistono ma che non ho potuto leggere."""
     prove, problemi, senza_finale = {}, [], set()
+
+    def voce_di(p, g, url):
+        return prove.setdefault((p, g), {"fasi": {}, "riassunto": None, "fonte": url, "testi": [], "non_lette": {}})
+
     for url, prova, gender, fase in pdf_della_gara(gara):
         if (prova, gender) in senza_finale:            # niente finale = prova non disputata: non cerco altro
             continue
         contenuto = scarica(url)
         if contenuto is None:
-            if fase == "fin":
+            if fase is None:
+                problemi.append(f"il libro non si scarica ({non_si_sa.get(url) or assenze.get(url)}): {url}")
+            elif url in non_si_sa:                     # guasto o rifiuto: la fase potrebbe esserci
+                voce_di(prova, gender, url)["non_lette"][fase] = [f"PDF non ottenuto ({non_si_sa[url]}) · {url}"]
+            elif fase == "fin":
                 senza_finale.add((prova, gender))
-            elif fase is None:
-                problemi.append(f"il libro non si scarica: {url}")
             continue
         try:
-            classifiche, errori = leggi_pagine(testo_pdf(contenuto))
+            testi = testo_pdf(contenuto)
+            classifiche, errori = leggi_pagine(testi)
         except Exception as e:                         # PDF rovinato: lo segnalo e vado avanti
-            problemi.append(f"{url}: PDF non leggibile ({type(e).__name__}: {e})")
+            guasto = f"PDF non leggibile ({type(e).__name__}: {e}) · {url}"
+            if prova:
+                voce_di(prova, gender, url)["non_lette"][fase] = [guasto]
+            else:
+                problemi.append(guasto)
             continue
-        problemi += [f"{e} · {url}" for e in errori]
         for (p, g, f, tipo), c in classifiche.items():
-            voce = prove.setdefault((p, g), {"fasi": {}, "riassunto": None, "fonte": url})
+            voce = voce_di(p, g, url)
+            voce["testi"] = testi
             if tipo == "74":
                 voce["riassunto"] = c
             elif f not in voce["fasi"] or tipo in ("73A", "73D"):      # la classifica vince sul dettaglio
                 voce["fasi"][f] = c
             if f == "fin":
                 voce["fonte"] = url
-        if prova and (prova, gender, fase) not in {(p, g, f) for p, g, f, _ in classifiche}:
-            problemi.append(f"{gender} {prova} {fase}: nessuna classifica riconosciuta · {url}")
+        for e in errori:
+            voce = voce_di(e["prova"], e["gender"], url)
+            voce["non_lette"].setdefault(e["fase"], []).append(f"{e['testo']} · {url}")
+            voce.setdefault("pagine_no", {}).setdefault(e["fase"], []).extend((url, n, testi[n - 1]) for n in e["pagine"])
+        if prova and not classifiche and not errori:   # PDF senza neanche una pagina riconosciuta
+            voce = voce_di(prova, gender, url)
+            voce["non_lette"][fase] = [f"nessuna classifica riconosciuta · {url}"]
+            voce.setdefault("pagine_no", {})[fase] = [(url, 1, testi[0] if testi else "")]
+    for voce in prove.values():                        # il dettaglio non letto non conta se ho la classifica
+        for f in list(voce["non_lette"]):
+            if f in voce["fasi"]:
+                del voce["non_lette"][f]
     return prove, problemi
 
 
@@ -301,6 +335,45 @@ def unisci_fasi(voce):
     return righe
 
 
+def nome_completo(nome, noc, testi):
+    """Nel riassunto i nomi lunghi sono tagliati («EIKERMANN GREGORCHUK»): cerco nelle altre pagine del libro
+    lo stesso cognome seguito dal nome proprio e dalla nazione."""
+    trovati = {nome}
+    modello = re.compile(rf"{re.escape(nome)}((?:[ ][A-ZÀ-Ý][a-zà-ÿ'.-]+)*)\s*{noc}\b")
+    for t in testi:
+        for m in modello.finditer(re.sub(r"\s+", " ", t)):
+            trovati.add(nome + m.group(1))
+    scelto = max(trovati, key=len)
+    if any(not scelto.startswith(x) for x in trovati) or all(e_cognome(p) is not False for p in scelto.split()):
+        raise PdfNonCapito(f"nome tagliato nel riassunto e non trovato altrove: {nome} ({noc})")
+    return scelto
+
+
+def dal_riassunto(voce):
+    """Righe con le tre fasi ricavate dal riassunto ufficiale (tipo 74), quando le pagine di una fase non si
+    leggono (Super Final: sfide Head-to-Head e due semifinali). I punti sono quelli ufficiali; il posto nella
+    fase si calcola dai punti. La finale, se è stata letta anche dalla sua pagina, deve essere uguale."""
+    righe = []
+    for u in voce["riassunto"]["righe"]:
+        r = vuota([nome_completo(u["nomi"][0], u["noc"], voce["testi"])], u["noc"])
+        r["stato"] = u["stato"]
+        for f, p in u["punti_fasi"].items():
+            r[f"{f}_punti"] = p
+        righe.append(r)
+    for f in FASI:
+        punti = [r[f"{f}_punti"] for r in righe if r[f"{f}_punti"] is not None and not r["stato"]]
+        for r in righe:
+            if r[f"{f}_punti"] is not None and not r["stato"]:
+                r[f"{f}_pos"] = 1 + sum(p > r[f"{f}_punti"] for p in punti)
+    finale = voce["fasi"].get("fin")
+    if finale:
+        for x in finale["righe"]:
+            r = trova(x["nomi"], x["noc"], righe)
+            if r is None or (r["fin_pos"], r["fin_punti"]) != (x["pos"], x["punti"]):
+                raise PdfNonCapito(f"{x['nomi'][0]}: la finale non coincide con il riassunto")
+    return righe
+
+
 def controlla_riassunto(righe, riassunto):
     """Confronta posizioni e punti calcolati con il riassunto ufficiale (tipo 74), quando c'è."""
     if riassunto is None:
@@ -342,7 +415,7 @@ def classifica(righe):
 def righe_prova(gara, prova, gender, grezze, data, fonte, riassunto, note):
     """Righe pronte per Notion di una prova (una classifica)."""
     specialita, sigla = PROVE[prova], gara["sigla"]
-    assenti = [r for r in grezze if r["stato"] != "WD" and all(r[f"{f}_punti"] is None for f in FASI)]
+    assenti = [r for r in grezze if r["stato"] in ("", "DNS") and all(r[f"{f}_punti"] is None for f in FASI)]
     blocco = classifica([r for r in grezze if r not in assenti])
     for r in assenti:                                  # servono solo per il confronto con il riassunto
         r["posizione"] = None
@@ -423,12 +496,26 @@ def leggi_gara(gara):
                 # ai Giochi alcune prove non si disputano; nelle altre gare invece ci devono essere tutte
                 (note if gara["livello"] == "Giochi multisport" else problemi).append(testo)
                 continue
+            non_lette = voce.get("non_lette", {})
             try:
-                grezze = voce["righe"] if "righe" in voce else unisci_fasi(voce)
-                data = voce["data"] if "righe" in voce else voce["fasi"]["fin"]["data"]
+                if "righe" in voce:                    # dal CSV
+                    grezze, data = voce["righe"], voce["data"]
+                elif non_lette and voce["riassunto"] and not prova.startswith("S"):
+                    grezze = dal_riassunto(voce)
+                    data = (voce["fasi"].get("fin") or voce["riassunto"])["data"]
+                    note.append(f"{gender} {prova}: fasi ricavate dal riassunto ufficiale")
+                elif non_lette:
+                    raise PdfNonCapito("fasi pubblicate ma non lette: " + ", ".join(sorted(non_lette)))
+                else:
+                    grezze, data = unisci_fasi(voce), voce["fasi"]["fin"]["data"]
+                    if not prova.startswith("S") and "prel" not in voce["fasi"]:
+                        note.append(f"{gender} {prova}: solo finale, nessun preliminare pubblicato")
                 righe += righe_prova(gara, prova, gender, grezze, data, voce["fonte"], voce["riassunto"], note)
             except PdfNonCapito as e:
                 problemi.append(f"{gender} {PROVE[prova]}: {e} (prova NON scritta) · {voce['fonte']}")
+                problemi += [f"    {x}" for elenco in non_lette.values() for x in elenco]
+                for pagine in voce.get("pagine_no", {}).values():
+                    testi_da_controllare.extend(p for p in pagine if p not in testi_da_controllare)
     righe = [r for r in righe if r["Data"] >= DATA_INIZIO]
     return righe, note, [f"{gara['torneo']}: {p}" for p in problemi]
 
@@ -662,7 +749,7 @@ def main():
         log(f"{esito}: {len(strane)}")
         for r in strane:
             log(f"  ⚠ {r['Riga']}")
-    log(f"DA CONTROLLARE: {len(aperte)}")
+    log(f"DA CONTROLLARE: {sum('(prova NON scritta)' in a for a in aperte)} prove non scritte · {len(aperte)} segnalazioni")
     for a in aperte:
         log(f"  ⚠ {a}")
     italiani = [r for r in tutte if r["NOC"] == "ITA" and r["Posizione"]]
@@ -685,6 +772,9 @@ if __name__ == "__main__":
         raise
     finally:
         (CARTELLA / "rapporto_diving.txt").write_text("\n".join(righe_rapporto) + "\n", encoding="utf-8")
+        (CARTELLA / "pagine_da_controllare.txt").write_text(
+            "\n".join(f"##### {url} · pagina {n}\n{testo}\n" for url, n, testo in testi_da_controllare)
+            or "Nessuna pagina da controllare.\n", encoding="utf-8")
     # lancio «rosso» su GitHub se c'è qualcosa da guardare nel rapporto
     if errori_sito or any("Errore Notion" in r for r in righe_rapporto):
         sys.exit(1)

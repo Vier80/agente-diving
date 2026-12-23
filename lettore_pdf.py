@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lettore dei PDF ufficiali dei risultati dei tuffi (scheda 89) · versione 0.2 (23/12/2026)
+"""Lettore dei PDF ufficiali dei risultati dei tuffi (scheda 89) · versione 0.3 (23/12/2026)
 ---------------------------------------------------------------------------
 Omega (Mondiali, Coppa del Mondo, Europei) e i siti dei Giochi (Asiatici, Centroamericani, Sudamericani)
 pubblicano PDF fatti con lo stesso modello. In fondo a ogni pagina c'è un codice, per esempio
@@ -14,6 +14,10 @@ Tipi di pagina letti qui:
     73F  dettaglio di tutti i tuffi, sincro
     74   riassunto della prova, con i punti di ogni fase  (solo nei libri; è la classifica ufficiale)
 
+Novità della 0.3, dalla prima prova a vuoto: sigle dei tuffi anche minuscole («107b»), nazione attaccata al nome
+(«AleksandraPOL»), tuffi non eseguiti da chi si ritira, ritirati senza nessun tuffo («0.0 WD»), punteggio
+riportato nelle semifinali della Super Final. Ogni errore dice anche QUALE classifica manca.
+
 Questo file legge soltanto il TESTO dei PDF: non scarica niente e non conosce Notion.
 Se qualcosa non torna solleva PdfNonCapito: meglio una prova non scritta che una classifica sbagliata.
 """
@@ -25,7 +29,9 @@ from io import BytesIO
 PUNTI = r"\d{1,3}\.\d{2}"
 STATI = r"DNS|DNF|DSQ|WDR|WD"
 CODICE = re.compile(r"DIV([MWX])(\d+M)(TEAM2)?-+([A-Z0-9]*?)-*\d{0,6}-*[_.]C?(73A|73D|73E|73F|74)(?![0-9A-Z])")
-TUFFO = re.compile(r"(?<!\S)\d{3,4}[A-D]\s+\d\.\d\s")            # «5337D 3.5 » = numero del tuffo e difficoltà
+TUFFO = re.compile(r"(?<!\S)\d{3,4}[A-Da-d]\s+\d\.\d(?=\s|$)")   # «5337D 3.5» = numero del tuffo e difficoltà
+# «10 BLAZOWSKA AleksandraPOL»: posto (anche «=10»), nome, nazione staccata oppure attaccata a una minuscola
+INIZIO = r"^(?:=?(\d+)\s+)?(\S.*?)(?:\s+|(?<=[a-zà-ÿ]))([A-Z]{3})"
 
 
 class PdfNonCapito(ValueError):
@@ -74,7 +80,7 @@ def tabella_73a(corpo):
     """«1 WANG Zongyuan CHN 495.00  Q» oppure «NEVESCANIN Matej CRO DNS»."""
     righe = []
     for riga in corpo:
-        m = re.match(rf"^(?:(\d+)\s+)?(\S.*?)\s+([A-Z]{{3}})\s+(?:({PUNTI})|({STATI})\b)(.*)$", riga)
+        m = re.match(rf"{INIZIO}\s+(?:({PUNTI})|({STATI})\b)(.*)$", riga)
         if m:
             pos, nome, noc, punti, stato, resto = m.groups()
             s = re.search(rf"\b({STATI})\b", resto)
@@ -111,11 +117,13 @@ def tabella_73d(corpo):
 
 def tabella_dettaglio(corpo, coppia):
     """73E e 73F: ogni atleta ha una riga per tuffo; il punteggio è il totale progressivo dell'ultimo."""
-    righe, attesa = [], []
+    righe, attesa, incompleti = [], [], []
     for riga in corpo:
+        if riga == "0.0":                    # tuffo mai fatto da un ritirato: non dice niente
+            continue
         t = TUFFO.search(riga)
         if not t:
-            m = re.match(rf"^(?:(\d+)\s+)?(\S.*?)\s+([A-Z]{{3}})\s+({STATI})\b", " ".join(attesa + [riga]))
+            m = re.match(rf"{INIZIO}\s+(?:0\.0\s+)?({STATI})\b", " ".join(attesa + [riga]))
             if m:                            # non partito: nessun tuffo
                 nomi = dividi_coppia(m.group(2)) if coppia else [m.group(2)]
                 righe.append(nuova(m.group(1), nomi, m.group(3), None, m.group(4)))
@@ -128,7 +136,8 @@ def tabella_dettaglio(corpo, coppia):
         testa = " ".join(attesa + [riga[:t.start()].strip()]).strip()
         attesa = []
         if testa:
-            m = re.match(r"^(?:(\d+)\s+)?(\S.*?)\s+([A-Z]{3})$", testa)
+            # nelle semifinali della Super Final dopo la nazione c'è il punteggio riportato: «CHN 255.90 1»
+            m = re.match(rf"{INIZIO}(?:\s+{PUNTI}\s+=?\d+)?$", testa)
             if not m:
                 raise PdfNonCapito(f"intestazione non riconosciuta: «{testa}»")
             nomi = dividi_coppia(m.group(2)) if coppia else [m.group(2)]
@@ -138,15 +147,20 @@ def tabella_dettaglio(corpo, coppia):
             raise PdfNonCapito(f"tuffo senza atleta: «{riga}»")
         resto = riga[t.end():]
         m = re.search(rf"({PUNTI})\s*=?\d+\s+({PUNTI})", resto)   # punti del tuffo, posto nel turno, totale
-        if m:
-            righe[-1]["punti"] = float(m.group(2))
+        if m:                                # è un totale progressivo: vale il più alto
+            righe[-1]["punti"] = max(float(m.group(2)), righe[-1]["punti"] or 0)
         s = re.search(rf"\b({STATI})\b", resto)
         if s:
             righe[-1]["stato"] = "WD" if s.group(1) == "WDR" else s.group(1)
+        elif not resto.strip():              # tuffo annunciato e non eseguito
+            incompleti.append(righe[-1])
         elif not m:
             raise PdfNonCapito(f"tuffo senza punteggio: «{riga}»")
     if attesa:
         raise PdfNonCapito(f"righe non capite in fondo: {attesa[:3]}")
+    for x in incompleti:                     # ammesso solo per chi risulta ritirato, squalificato o non partito
+        if not x["stato"]:
+            raise PdfNonCapito(f"{x['nomi']}: tuffi non eseguiti, ma non è indicato il ritiro")
     return righe
 
 
@@ -185,31 +199,39 @@ def fase_di(codice, testata):
 
 
 def leggi_pagine(pagine):
-    """Tutte le classifiche trovate: {(prova, Gender, fase, tipo): {"data", "righe"}}; nel tipo 74 la fase è "".
-    Con «errori» = le pagine non capite, da mettere nel rapporto."""
+    """Restituisce (classifiche, errori).
+    classifiche = {(prova, Gender, fase, tipo): {"data", "righe"}}; nel tipo 74 la fase è "".
+    errori = [{"testo", "prova", "gender", "fase", "pagine"}]: le pagine non capite, con la classifica che
+    contengono. Così l'agente sa che quella fase ESISTE e non scrive una prova a metà."""
     gruppi, errori = {}, []
     for n, testo in enumerate(pagine, start=1):
         m = CODICE.search(testo)
         if not m or m.group(1) == "X" or m.group(2) not in ("3M", "10M"):
             continue
         sesso, altezza, coppia, codice, tipo = m.groups()
+        prova, gender = ("S" if coppia else "") + altezza, {"M": "Men", "W": "Women"}[sesso]
+
+        def sbagliata(messaggio, fase):
+            errori.append({"testo": f"pagina {n}: {messaggio}", "prova": prova, "gender": gender,
+                           "fase": fase, "pagine": [n]})
         linee = [re.sub(r"\s+", " ", x).strip() for x in testo.split("\n")]
         inizio = next((i for i, x in enumerate(linee) if re.match(r"(Rank|Order)\b", x)), None)
         giorno = next((g for x in linee[:inizio] if (g := re.search(r"\b(\d{1,2}) ([A-Z]{3}) (\d{4})\b", x))), None)
         if inizio is None or giorno is None:
-            errori.append(f"pagina {n}: manca la tabella o la data ({m.group(0)})")
+            fase = {"PREL": "prel", "SFNL": "semi", "FNL": "fin"}.get(codice, "riassunto" if tipo == "74" else "?")
+            sbagliata(f"manca la tabella o la data ({m.group(0)})", fase)
             continue
         fine = next((i for i, x in enumerate(linee) if i > inizio
                      and (re.match(r"(Legend|Note|Official Timekeeping)", x) or CODICE.search(x))), len(linee))
-        prova = ("S" if coppia else "") + altezza
         try:
             fase = "" if tipo == "74" else fase_di(codice, linee[:inizio])
         except PdfNonCapito as e:
-            errori.append(f"pagina {n}: {e}")
+            sbagliata(str(e), "?")
             continue
         data = datetime.strptime(" ".join(giorno.groups()).title(), "%d %b %Y").date().isoformat()
-        g = gruppi.setdefault((prova, {"M": "Men", "W": "Women"}[sesso], fase, tipo),
-                              {"data": data, "corpo": [], "testa": linee[inizio], "pagina": n})
+        g = gruppi.setdefault((prova, gender, fase, tipo),
+                              {"data": data, "corpo": [], "testa": linee[inizio], "pagine": []})
+        g["pagine"].append(n)
         g["corpo"] += [x for x in linee[inizio + 1:fine] if x and not re.fullmatch(r"Group \d+", x)]
     classifiche = {}
     for chiave, g in gruppi.items():
@@ -226,7 +248,8 @@ def leggi_pagine(pagine):
             controlla(righe, prova, fase, tipo)
             classifiche[chiave] = {"data": g["data"], "righe": righe}
         except PdfNonCapito as e:
-            errori.append(f"pagina {g['pagina']}, {gender} {prova} {fase or 'riassunto'} ({tipo}): {e}")
+            errori.append({"testo": f"pagina {g['pagine'][0]}, {gender} {prova} {fase or 'riassunto'} ({tipo}): {e}",
+                           "prova": prova, "gender": gender, "fase": fase or "riassunto", "pagine": g["pagine"]})
     return classifiche, errori
 
 
