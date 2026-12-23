@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Agente Diving – risultati dei tuffi (PDF ufficiali -> Notion) (scheda 89)
 
-Versione 0.3 (23/12/2026) · fonti: PDF ufficiali di Omega e dei Giochi, non il sito World Aquatics
+Versione 0.4 (23/12/2026) · fonti: PDF ufficiali di Omega e dei Giochi, non il sito World Aquatics
 ---------------------------------------------------------------------------
 Legge le classifiche ufficiali delle gare elencate in gare_diving.csv e le scrive nel database Notion
 «Agente Diving»: UNA RIGA PER TUFFATORE (o per COPPIA nel sincro) E PER GARA, con posizione e punteggio
@@ -53,7 +53,7 @@ import requests
 from lettore_pdf import PdfNonCapito, e_cognome, leggi_pagine, testo_pdf
 
 # ====================================================================== IMPOSTAZIONI
-VERSIONE = "0.3"
+VERSIONE = "0.4"
 CARTELLA = Path(".")
 FILE_GARE = CARTELLA / "gare_diving.csv"
 FILE_INTEGRAZIONI = CARTELLA / "integrazioni_diving.csv"
@@ -100,7 +100,7 @@ LIVELLI = ["Giochi Olimpici", "Campionati del Mondo", "Coppa del Mondo",
 
 # Nomi ESATTI delle colonne del database (scheda 89 §7.1)
 COLONNE = {
-    "titolo": "Riga", "atleta": "Atleta", "noc": "NOC", "idaqua": "ID AQUA", "gender": "Gender",
+    "titolo": "Riga", "atleta": "Atleta", "noc": "NOC", "gender": "Gender",
     "specialita": "Specialità", "posizione": "Posizione", "stato": "Stato", "fase": "Fase raggiunta",
     "fin_pos": "Finale pos", "fin_punti": "Finale punti",
     "semi_pos": "Semifinale pos", "semi_punti": "Semifinale punti",
@@ -109,7 +109,7 @@ COLONNE = {
     "fonte": "Fonte", "uid": "ID univoco",
 }
 NUMERI = ("posizione", "fin_pos", "fin_punti", "semi_pos", "semi_punti", "prel_pos", "prel_punti", "partenti")
-TESTI = ("atleta", "noc", "idaqua", "uid")
+TESTI = ("atleta", "noc", "uid")
 SCELTE = ("gender", "specialita", "stato", "fase", "torneo", "livello")
 
 NOTION_HEADERS = {
@@ -289,11 +289,23 @@ def leggi_pdf_gara(gara):
 # ====================================================================== DALLE FASI ALLA GARA
 def stesso(a, b):
     """Stesso atleta (o stessa coppia) scritto in modo un po' diverso: «WESEMANN Moritz» e «WESEMANN Moritz
-    Linus», oppure il nome tagliato del riassunto «EIKERMANN GREGORCHUK»."""
+    Linus», il nome tagliato del riassunto «EIKERMANN GREGORCHUK», oppure abbreviato: «ANTOLINO PACHECO
+    Valeria A.» e «ANTOLINO PACHECO Valeria Angelina»."""
     if len(a) != len(b):
         return False
-    a, b = ([set(chiave_nome(n).split()) for n in sorted(x)] for x in (a, b))
-    return all(x <= y or y <= x for x, y in zip(a, b))
+
+    def parole(nome):                                  # come chiave_nome, ma tengo il punto delle abbreviazioni
+        s = unicodedata.normalize("NFKD", nome)
+        return re.findall(r"[A-Z0-9']+\.?", "".join(c for c in s if not unicodedata.combining(c)).upper())
+
+    def uguali(p, q):
+        return (p.rstrip(".") == q.rstrip(".") or (p.endswith(".") and q.startswith(p[:-1]))
+                or (q.endswith(".") and p.startswith(q[:-1])))
+
+    def compatibili(x, y):                             # ogni parola del nome più corto è anche nell'altro
+        corto, lungo = sorted((parole(x), parole(y)), key=len)
+        return all(any(uguali(p, q) for q in lungo) for p in corto)
+    return all(compatibili(x, y) for x, y in zip(sorted(a), sorted(b)))
 
 
 def trova(nomi, noc, righe):
@@ -432,7 +444,7 @@ def righe_prova(gara, prova, gender, grezze, data, fonte, riassunto, note):
         chiave = "+".join(sorted(chiave_nome(n) for n in nomi))
         pronte.append({
             COLONNE["titolo"]: f"{nome} · {specialita} · {gara['torneo']}", COLONNE["atleta"]: nome,
-            COLONNE["noc"]: noc, COLONNE["idaqua"]: "", COLONNE["gender"]: gender,
+            COLONNE["noc"]: noc, COLONNE["gender"]: gender,
             COLONNE["specialita"]: specialita, COLONNE["posizione"]: r["posizione"], COLONNE["stato"]: r["stato"],
             COLONNE["fase"]: r["fase"],
             **{COLONNE[f"{f}_{c}"]: r[f"{f}_{c}"] for f in FASI for c in ("pos", "punti")},
@@ -656,7 +668,7 @@ def segna_esiti(righe, ids, visti):
 
 # ====================================================================== GIRO COMPLETO
 COLONNE_CSV = ["ID univoco", "Torneo", "Livello", "Data", "Gender", "Specialità", "Posizione", "Stato", "Atleta",
-               "NOC", "ID AQUA", "Fase raggiunta", "Finale pos", "Finale punti", "Semifinale pos",
+               "NOC", "Fase raggiunta", "Finale pos", "Finale punti", "Semifinale pos",
                "Semifinale punti", "Preliminari pos", "Preliminari punti", "Partenti", "Fonte", "Esito"]
 
 

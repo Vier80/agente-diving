@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lettore dei PDF ufficiali dei risultati dei tuffi (scheda 89) · versione 0.3 (23/12/2026)
+"""Lettore dei PDF ufficiali dei risultati dei tuffi (scheda 89) · versione 0.4 (23/12/2026)
 ---------------------------------------------------------------------------
 Omega (Mondiali, Coppa del Mondo, Europei) e i siti dei Giochi (Asiatici, Centroamericani, Sudamericani)
 pubblicano PDF fatti con lo stesso modello. In fondo a ogni pagina c'è un codice, per esempio
@@ -17,6 +17,9 @@ Tipi di pagina letti qui:
 Novità della 0.3, dalla prima prova a vuoto: sigle dei tuffi anche minuscole («107b»), nazione attaccata al nome
 («AleksandraPOL»), tuffi non eseguiti da chi si ritira, ritirati senza nessun tuffo («0.0 WD»), punteggio
 riportato nelle semifinali della Super Final. Ogni errore dice anche QUALE classifica manca.
+
+Novità della 0.4: un «10» dei giudici attaccato al voto prima («9.59.510 91.20 1 370.40») non viene più scambiato
+per il punteggio del tuffo (Montreal 2026, finale 10 m donne).
 
 Questo file legge soltanto il TESTO dei PDF: non scarica niente e non conosce Notion.
 Se qualcosa non torna solleva PdfNonCapito: meglio una prova non scritta che una classifica sbagliata.
@@ -146,7 +149,9 @@ def tabella_dettaglio(corpo, coppia):
         if not righe:
             raise PdfNonCapito(f"tuffo senza atleta: «{riga}»")
         resto = riga[t.end():]
-        m = re.search(rf"({PUNTI})\s*=?\d+\s+({PUNTI})", resto)   # punti del tuffo, posto nel turno, totale
+        # punti del tuffo, posto nel turno, totale. Lo spazio dopo i punti è obbligatorio: in «9.59.510 91.20 1
+        # 370.40» il pezzo «9.510 91.20» sembrerebbe punti + posto + totale, ma è il voto 10 di un giudice
+        m = re.search(rf"({PUNTI})\s+=?\d+\s+({PUNTI})", resto)
         if m:                                # è un totale progressivo: vale il più alto
             righe[-1]["punti"] = max(float(m.group(2)), righe[-1]["punti"] or 0)
         s = re.search(rf"\b({STATI})\b", resto)
