@@ -1,0 +1,68 @@
+# Workflow «Agente Diving» · versione 2 (23/12/2026) · Progetto LA28 · scheda 89
+# Da mettere nel repository vier80/agente-diving come:
+#   .github/workflows/diving.yml      (Add file → Create new file)
+# Si lancia a mano: Actions → Agente Diving → Run workflow.
+# Con dry_run = "true" (predefinito) prepara il rapporto ma NON scrive su Notion.
+
+name: Agente Diving
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Solo prova (non scrive su Notion)?"
+        type: choice
+        options: ["true", "false"]
+        default: "true"
+      solo_gara:
+        description: "Facoltativo, solo il valore: testo del nome della gara o della città (es. Montreal) oppure sigla di gare_diving.csv (es. EUR25)"
+        default: ""
+      data_inizio:
+        description: "Prima data da leggere (AAAA-MM-GG)"
+        default: "2025-01-01"
+
+permissions:
+  contents: read
+
+# Un lancio alla volta: due lanci insieme potrebbero scrivere doppioni in Notion
+concurrency:
+  group: agente-diving
+  cancel-in-progress: false
+
+jobs:
+  agente:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      # 1. Scarica i file del repository
+      - uses: actions/checkout@v4
+
+      # 2. Prepara Python
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 3. Installa le librerie (requirements.txt: requests e pypdf)
+      - name: Installa il necessario
+        run: pip install -r requirements.txt
+
+      # 4. Legge i PDF ufficiali e (se dry_run = false) scrive su Notion
+      - name: Legge i PDF e scrive su Notion
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_DATABASE_ID: ${{ secrets.NOTION_DATABASE_ID }}
+          DRY_RUN: ${{ inputs.dry_run || 'true' }}
+          SOLO_GARA: ${{ inputs.solo_gara }}
+          DATA_INIZIO: ${{ inputs.data_inizio || '2025-01-01' }}
+        run: python -u scrape_diving.py
+
+      # 5. Conserva rapporto e CSV (scaricabili da «Artifacts»)
+      - name: Conserva rapporto e CSV
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rapporto-diving
+          path: |
+            rapporto_diving.txt
+            prova_diving.csv
+          if-no-files-found: ignore
